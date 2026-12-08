@@ -130,6 +130,7 @@ std::atomic<u64> vram_card_free{0};
 struct SystemLoad {
     std::atomic<float> cpu{-1.0f}; ///< this process, % of the machine (all cores = 100 %)
     std::atomic<float> gpu{-1.0f}; ///< this process, % of the busiest 3D engine
+    std::atomic<float> gpu_clock_mhz{-1.0f}; ///< AMD GPU core clock, MHz
     std::atomic<u64> ram{0};       ///< this process's working set
     std::atomic<u64> ram_free{0};  ///< the machine's available physical memory, 0: not known
 };
@@ -227,7 +228,72 @@ void SampleCpu() {}
 u64 AvailableMemory() {
     return 0;
 }
-void StartGpuSampler() {}
+
+// Read the active AMDGPU core clock without touching the game's render thread. Prefer the
+// standard hwmon frequency (Hz); fall back to the active pp_dpm_sclk level for older cards.
+float ReadGpuClockMhz() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path drm_root{"/sys/class/drm"};
+    for (fs::directory_iterator card(drm_root, ec), end; card != end && !ec; card.increment(ec)) {
+        const std::string name = card->path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.size() <= 4 ||
+            !std::isdigit(static_cast<unsigned char>(name[4]))) {
+            continue;
+        }
+        const fs::path device = card->path() / "device";
+        std::ifstream vendor_file(device / "vendor");
+        std::string vendor;
+        if (!(vendor_file >> vendor) || vendor != "0x1002") {
+            continue;
+        }
+
+        const fs::path hwmon = device / "hwmon";
+        std::error_code hwmon_ec;
+        for (fs::directory_iterator sensor(hwmon, hwmon_ec), sensor_end;
+             sensor != sensor_end && !hwmon_ec; sensor.increment(hwmon_ec)) {
+            std::ifstream frequency(sensor->path() / "freq1_input");
+            u64 hz = 0;
+            if (frequency >> hz && hz > 0) {
+                return float(hz) / 1000000.0f;
+            }
+        }
+
+        std::ifstream dpm(device / "pp_dpm_sclk");
+        std::string line;
+        while (std::getline(dpm, line)) {
+            if (line.find('*') == std::string::npos) {
+                continue;
+            }
+            const auto colon = line.find(':');
+            if (colon == std::string::npos) {
+                continue;
+            }
+            char* parsed_end = nullptr;
+            const float mhz = std::strtof(line.c_str() + colon + 1, &parsed_end);
+            if (parsed_end != line.c_str() + colon + 1 && mhz > 0.0f) {
+                return mhz;
+            }
+        }
+    }
+    return -1.0f;
+}
+
+void StartGpuSampler() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            for (;;) {
+                if (BbSettings::Get().show_gpu) {
+                    Load().gpu_clock_mhz.store(ReadGpuClockMhz(), std::memory_order_relaxed);
+                } else {
+                    Load().gpu_clock_mhz.store(-1.0f, std::memory_order_relaxed);
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        }).detach();
+    });
+}
 #endif
 
 // The frame-time graph (NotePresent writes, FpsCounter reads, both on the present thread).
@@ -1171,6 +1237,15 @@ void FpsCounter() {
         } else {
             ImGui::TextColored(LoadColor(gpu, 90.0f, 97.0f), "%.0f%%", double(gpu));
         }
+#ifndef _WIN32
+        const float clock_mhz = Load().gpu_clock_mhz.load(std::memory_order_relaxed);
+        ImGui::SameLine(0.0f, model_gap);
+        if (clock_mhz < 0.0f) {
+            ImGui::TextDisabled("-- MHz");
+        } else {
+            ImGui::Text("%.0f MHz", double(clock_mhz));
+        }
+#endif
         if (!gpu_name.empty()) {
             ImGui::SameLine(0.0f, model_gap);
             ImGui::TextDisabled("%s", gpu_name.c_str());
